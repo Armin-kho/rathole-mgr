@@ -79,7 +79,7 @@ if [[ $# -gt 0 ]]; then
     exec "$INSTALL_PATH" "$@"
 elif [[ -t 0 ]]; then
     exec "$INSTALL_PATH"
-elif [[ -r /dev/tty ]]; then
+elif ( : < /dev/tty ) 2>/dev/null; then
     exec "$INSTALL_PATH" < /dev/tty
 else
     echo -e "Run anytime with: ${RED}sudo rathole${NC}"
