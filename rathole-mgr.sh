@@ -5,7 +5,7 @@
 # ==============================================================================
 set -uo pipefail
 
-VERSION="2.1.0"
+VERSION="2.2.0"
 RATHOLE_VERSION="v0.5.0"
 GITHUB_REPO="Armin-kho/rathole-mgr"
 BIN_PATH="/usr/local/bin/rathole-core"
@@ -21,6 +21,7 @@ OPT_BACKUP="$CFG_DIR/opt-backup.env"
 BACKUP_DIR="/root/rathole-backups"
 NET_OPT_SVC="rathole-net-opt"
 SYNC_DOM_SVC="rathole-sync-dom"
+REAP_SVC="rathole-reap"
 
 # BackPack 3-color theme: Red (accents/numbers/errors), White (titles/values), Gray (hints/rules)
 RED='\033[0;31m'
@@ -721,10 +722,84 @@ def decode_link(link_str):
     return obj
 
 
+def _split_ip_port(ep):
+    if ep.startswith("["):
+        m = re.match(r'^\[([^\]]+)\]:(\d+)$', ep)
+        return (m.group(1), m.group(2)) if m else (None, None)
+    if ":" in ep:
+        ip, port = ep.rsplit(":", 1)
+        return ip.split("%")[0], port
+    return None, None
+
+
+def reap_stale_rathole_sockets(idle_ms=15000):
+    """Close rathole-core CLOSE-WAIT / FIN-WAIT-2 sockets idle >= idle_ms."""
+    killed = 0
+    for state in ("close-wait", "fin-wait-2"):
+        try:
+            raw = subprocess.check_output(["ss", "-tinp", "state", state], text=True, stderr=subprocess.DEVNULL)
+        except Exception:
+            continue
+        lines = raw.splitlines()
+        i = 0
+        while i < len(lines):
+            hdr = lines[i]
+            info = lines[i + 1] if i + 1 < len(lines) and lines[i + 1].startswith(("\t", " ")) else ""
+            i += 2 if info else 1
+            if "rathole-core" not in hdr:
+                continue
+            parts = hdr.split()
+            if len(parts) < 4:
+                continue
+            try:
+                recv_q, send_q = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            if recv_q != 0 or send_q != 0:
+                continue
+            m_rcv = re.search(r"lastrcv:(\d+)", info)
+            m_snd = re.search(r"lastsnd:(\d+)", info)
+            m_ack = re.search(r"lastack:(\d+)", info)
+            # Require at least lastrcv and lastsnd >= idle_ms (and lastack >= idle_ms if present)
+            if not m_rcv or not m_snd:
+                continue
+            if int(m_rcv.group(1)) < idle_ms or int(m_snd.group(1)) < idle_ms:
+                continue
+            if m_ack and int(m_ack.group(1)) < idle_ms:
+                continue
+            lip, lport = _split_ip_port(parts[2])
+            rip, rport = _split_ip_port(parts[3])
+            if not (lip and lport and rip and rport):
+                continue
+            subprocess.run(
+                ["ss", "-K", "src", lip, "sport", "=", f":{lport}", "dst", rip, "dport", "=", f":{rport}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            killed += 1
+    return killed
+
+
+def run_reap_daemon():
+    while True:
+        try:
+            reap_stale_rathole_sockets(idle_ms=15000)
+        except Exception:
+            pass
+        time.sleep(10)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(1)
     cmd = sys.argv[1]
+    if cmd == "reap-once":
+        print(reap_stale_rathole_sockets(idle_ms=15000))
+        return
+    elif cmd == "reap-daemon":
+        run_reap_daemon()
+        return
     if cmd == "alloc-sync":
         print(alloc_sync_addr())
     elif cmd == "alloc-ctrl":
@@ -977,7 +1052,23 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+
+    cat > "/etc/systemd/system/${REAP_SVC}.service" <<EOF
+[Unit]
+Description=Rathole Stale Half-Close Socket Reaper (15s idle CLOSE-WAIT/FIN-WAIT-2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env python3 ${SYNC_HELPER} reap-daemon
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
     systemctl daemon-reload
+    systemctl enable --now "${REAP_SVC}.service" >/dev/null 2>&1 || true
 }
 
 # ------------------------------------------------------------------------------
@@ -1110,6 +1201,10 @@ ORIG_SOMAXCONN='$(read_sysctl_norm net.core.somaxconn)'
 ORIG_SYN_BACKLOG='$(read_sysctl_norm net.ipv4.tcp_max_syn_backlog)'
 ORIG_TW_BUCKETS='$(read_sysctl_norm net.ipv4.tcp_max_tw_buckets)'
 ORIG_FIN_TIMEOUT='$(read_sysctl_norm net.ipv4.tcp_fin_timeout)'
+ORIG_ORPHAN_RETRIES='$(read_sysctl_norm net.ipv4.tcp_orphan_retries)'
+ORIG_KA_TIME='$(read_sysctl_norm net.ipv4.tcp_keepalive_time)'
+ORIG_KA_INTVL='$(read_sysctl_norm net.ipv4.tcp_keepalive_intvl)'
+ORIG_KA_PROBES='$(read_sysctl_norm net.ipv4.tcp_keepalive_probes)'
 ORIG_TW_REUSE='$(read_sysctl_norm net.ipv4.tcp_tw_reuse)'
 ORIG_PORT_RANGE='$(read_sysctl_norm net.ipv4.ip_local_port_range)'
 ORIG_FILE_MAX='$(read_sysctl_norm fs.file-max)'
@@ -1174,6 +1269,10 @@ apply_network_optimizations() {
         echo "net.ipv4.tcp_max_syn_backlog = 16384"
         echo "net.ipv4.tcp_max_tw_buckets = 262144"
         echo "net.ipv4.tcp_fin_timeout = 15"
+        echo "net.ipv4.tcp_orphan_retries = 1"
+        echo "net.ipv4.tcp_keepalive_time = 60"
+        echo "net.ipv4.tcp_keepalive_intvl = 10"
+        echo "net.ipv4.tcp_keepalive_probes = 3"
         echo "net.ipv4.tcp_tw_reuse = 1"
         echo "net.ipv4.ip_local_port_range = 32768 65000"
         local cur_fmax
@@ -1276,6 +1375,10 @@ restore_network_optimizations() {
     restore_sysctl_val "net.ipv4.tcp_max_syn_backlog" "${ORIG_SYN_BACKLOG:-}"
     restore_sysctl_val "net.ipv4.tcp_max_tw_buckets" "${ORIG_TW_BUCKETS:-}"
     restore_sysctl_val "net.ipv4.tcp_fin_timeout" "${ORIG_FIN_TIMEOUT:-}"
+    restore_sysctl_val "net.ipv4.tcp_orphan_retries" "${ORIG_ORPHAN_RETRIES:-}"
+    restore_sysctl_val "net.ipv4.tcp_keepalive_time" "${ORIG_KA_TIME:-}"
+    restore_sysctl_val "net.ipv4.tcp_keepalive_intvl" "${ORIG_KA_INTVL:-}"
+    restore_sysctl_val "net.ipv4.tcp_keepalive_probes" "${ORIG_KA_PROBES:-}"
     restore_sysctl_val "net.ipv4.tcp_tw_reuse" "${ORIG_TW_REUSE:-}"
     restore_sysctl_val "net.ipv4.ip_local_port_range" "${ORIG_PORT_RANGE:-}"
     restore_sysctl_val "fs.file-max" "${ORIG_FILE_MAX:-}"
@@ -2094,7 +2197,7 @@ do_uninstall() {
     fi
 
     # Stop/disable global & legacy services
-    for svc in "$SYNC_DOM_SVC" "$NET_OPT_SVC" "rathole-server" "rathole-client"; do
+    for svc in "$SYNC_DOM_SVC" "$REAP_SVC" "$NET_OPT_SVC" "rathole-server" "rathole-client"; do
         systemctl stop "${svc}.service" 2>/dev/null || true
         systemctl disable "${svc}.service" 2>/dev/null || true
         rm -f "/etc/systemd/system/${svc}.service"
@@ -2208,6 +2311,12 @@ main() {
     check_deps
     ensure_dirs
     self_install
+
+    # Auto-enable dead-socket reaper on upgrades when tunnels already exist
+    if compgen -G "${TUNNELS_DIR}/*.meta" >/dev/null && [[ ! -f "/etc/systemd/system/${REAP_SVC}.service" ]]; then
+        write_sync_helper
+        write_systemd_units
+    fi
 
     # CLI support: rathole --apply 'rh://...'
     if [[ "${1:-}" == "--apply" && -n "${2:-}" ]]; then
